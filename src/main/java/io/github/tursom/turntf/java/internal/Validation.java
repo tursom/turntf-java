@@ -3,6 +3,8 @@ package io.github.tursom.turntf.java.internal;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.github.tursom.turntf.java.DeliveryMode;
+import io.github.tursom.turntf.java.AttachmentType;
+import io.github.tursom.turntf.java.StreamFrameRequest;
 import io.github.tursom.turntf.java.UpsertUserMetadataRequest;
 import io.github.tursom.turntf.java.ProtocolError;
 import io.github.tursom.turntf.java.SessionRef;
@@ -29,6 +31,7 @@ public final class Validation {
     }
 
     public static void validateUserRef(UserRef ref, String field) {
+        if (ref == null) throw new IllegalArgumentException(field + " is required");
         requirePositive(ref.nodeId(), field + ".nodeId");
         requirePositive(ref.userId(), field + ".userId");
     }
@@ -61,9 +64,28 @@ public final class Validation {
     }
 
     public static void validateSessionRef(SessionRef ref, String field) {
-        requirePositive(ref.servingNodeId(), field + ".servingNodeId");
-        if (ref.sessionId() == null || ref.sessionId().isEmpty()) {
-            throw new IllegalArgumentException(field + ".sessionId is required");
+        if (ref == null || !ref.valid()) {
+            throw new IllegalArgumentException(field + " must have a positive servingNodeId and nonblank sessionId");
+        }
+    }
+
+    /** 与服务端 manager 的实际约束一致，Stream 发送必须有有效的目标会话。 */
+    public static void validateStreamFrame(StreamFrameRequest frame) {
+        if (frame == null) throw new IllegalArgumentException("frame is required");
+        validateUserRef(frame.target(), "target");
+        validateSessionRef(frame.targetSession(), "targetSession");
+        if (frame.streamId().length != 16) throw new IllegalArgumentException("streamId must be 16 bytes");
+        if (frame.kind() == null) throw new IllegalArgumentException("kind is required");
+        if (frame.payload().length > 128 * 1024) throw new IllegalArgumentException("payload exceeds 128 KiB");
+        // epoch/offset/window 是 uint64，不得用有符号正数校验截断高半区。
+    }
+
+    /** 当前用户回退仅适用于订阅/黑名单；列表还允许未指定类型。 */
+    public static void validateAttachmentOwner(UserRef owner, AttachmentType type, boolean listing) {
+        validateOptionalUserRef(owner, "owner");
+        if (isZeroUserRef(owner) && type != AttachmentType.CHANNEL_SUBSCRIPTION
+            && type != AttachmentType.USER_BLACKLIST && !(listing && type == null)) {
+            throw new IllegalArgumentException("channel manager/writer requires an explicit owner");
         }
     }
 

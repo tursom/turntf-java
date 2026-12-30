@@ -3,7 +3,7 @@
 `turntf-java` 是 turntf 的 Java SDK，面向需要在 JVM 侧接入 turntf 服务的业务代码、后台任务和测试工具。它封装了两类能力：
 
 - **TurntfHttpClient**：阻塞式 HTTP JSON 管理与查询客户端，适用于脚本、后台任务和管理面
-- **TurntfClient**：基于 WebSocket + Protobuf + `CompletableFuture` 的实时客户端，适用于需要实时推送和自动重连的应用
+- **TurntfClient**：基于 WebSocket 或 JDK 21 原生 UDS + Protobuf + `CompletableFuture` 的实时客户端，适用于需要实时推送和自动重连的应用
 
 当前 Java SDK 已覆盖这些核心语义：
 
@@ -12,6 +12,30 @@
 - `session_ref`、`resolveUserSessions()` 与按会话定向的 transient packet
 - `saveMessage -> saveCursor -> ack` 的可靠性顺序
 - 用户、附件、消息、事件、元数据、集群运维等 RPC
+- 原生 UNIX socket：TNTF v1 握手、普通/realtime 两种 mode、长度帧与连接期限
+- WS/UDS 正式 reconnect token 轮换、到期处理与 unauthorized 后显式密码恢复
+- 专用 Stream raw/tracked 帧、独立推送回调与完整 uint64 位模式
+- WS/HTTP trace 请求与结果、持久消息 force_sync/no_sync、recipient 三元组游标
+
+完整的 [中文功能同步矩阵](docs/feature-parity.md) 包含 24 种请求逐项映射、兼容构造、限制和验证边界。
+
+同机 UDS 接入可使用新增的便捷构造器（需要 JDK 21 和操作系统支持 UNIX socket）：
+
+```java
+TurntfClient client = new TurntfClient(new Config(
+    "http://localhost:8080", // HTTP helper 仍使用该地址
+    new Credentials("alice.login", PasswordInput.plain("alice-password")),
+    "/run/turntf/client.sock"
+));
+client.connect().join();
+client.ping().join();
+client.close();
+```
+
+未设置 `unixSocketPath` 时继续使用 WebSocket，原有两参数及完整 13 参数 `Config` 构造调用均保留。
+`unixMaxFrameBytes` 默认 1 MiB，启用 UDS 时允许 `1..8388608`；完整配置末尾可追加路径和帧上限。
+UDS 不使用 HTTP Upgrade，不提供 HTTP-over-UDS，也不会失败后回退 WebSocket。
+完整配置、线程和测试边界见 [原生 UDS 接入](docs/unix-socket-transport.md)。
 
 ## 安装与集成
 
@@ -276,6 +300,7 @@ public interface CursorStore {
 - `onLogin(LoginInfo info)` -- 登录成功
 - `onMessage(Message message)` -- 收到新消息（已持久化并 ack）
 - `onPacket(Packet packet)` -- 收到瞬态数据包
+- `onStreamFrame(StreamFramePushed frame)` -- 专用 Stream 推送，默认空实现兼容旧 listener
 - `onError(Throwable error)` -- 非致命错误
 - `onDisconnect(Throwable error)` -- 连接断开
 
@@ -285,6 +310,7 @@ public interface CursorStore {
 - 初连和重连的登录帧固定声明 `client-v1alpha5`；SDK 在发布登录状态前校验服务端确认值
 - 断开时清空认证态、失败 pending RPC、触发 `onDisconnect()`；若 `reconnect=true` 且非鉴权或协议版本终止错误，则按指数退避自动重连
 - 重连帧携带 `CursorStore.loadSeenMessages()` 快照，服务端跳过已持久化消息
+- 每次登录成功刷新短期 reconnect token 与过期时间；重连优先用有效 token，到期使用密码。unauthorized 清缓存并停止自动重连，未 close 的客户端可显式 `connect()` 重新用密码登录；HTTP Bearer 独立管理
 - `LoginInfo.sessionRef()` 标识当前在线会话，`sendPacketToSession()` 可定向投递
 
 ### 消息可靠性：saveMessage -> saveCursor -> ack
@@ -296,6 +322,7 @@ public interface CursorStore {
 5. 触发 `ClientListener.onMessage(message)`
 
 注意：`AckMessage` 仅为连接内去重提示；真正的可靠恢复依赖重连时上报的 `seen_messages`。
+游标和存储去重键使用 `(recipient, nodeId, seq)`；旧 `MessageCursor(nodeId, seq)` 仍可构造，上报时省略 recipient，服务端将其解释为当前用户收件箱。
 
 ### 错误模型
 
@@ -318,9 +345,10 @@ public interface CursorStore {
 ## 构建与测试
 
 ```bash
+gradle --offline test build # JDK 21 离线测试、生成协议与完整构建
 gradle clean test       # 运行全部测试
 gradle jar              # 构建 JAR
-gradle generateProto    # 从 proto/client.proto 生成 Java 代码
+gradle generateProto    # 从 proto/client.proto 与 relay.proto 生成 Java 代码
 gradle publishToMavenLocal  # 发布到本地 Maven 仓库
 ```
 

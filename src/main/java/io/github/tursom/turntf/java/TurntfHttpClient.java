@@ -330,6 +330,28 @@ public class TurntfHttpClient {
      * @throws IllegalArgumentException 如果消息体为 {@code null} 或空数组
      */
     public Message postMessage(String token, UserRef target, byte[] body) {
+        return postMessageResult(token, new SendMessageInput(target, body)).message();
+    }
+
+    /**
+     * 发送持久化消息，公开 sync_mode 与 trace_requested，旧返回形状保持为 Message。
+     * @param token HTTP 登录取得的独立 Bearer token
+     * @param input 持久化发送参数
+     * @return 服务端回显消息
+     */
+    public Message postMessage(String token, SendMessageInput input) {
+        return postMessageResult(token, input).message();
+    }
+
+    /**
+     * 发送持久化消息并保留响应中的 trace_id；本方法不写实时客户端的 CursorStore。
+     * @param token HTTP Bearer，不能使用实时 reconnect token
+     * @param input 正文、目标、sync_mode 和追踪开关
+     * @return 消息及可选轨迹 ID
+     */
+    public SendMessageResult postMessageResult(String token, SendMessageInput input) {
+        UserRef target = input.target();
+        byte[] body = input.body();
         Validation.validateUserRef(target, "target");
         if (body == null || body.length == 0) {
             throw new IllegalArgumentException("body is required");
@@ -338,7 +360,12 @@ public class TurntfHttpClient {
         // Jackson serializes byte[] as base64, matching the HTTP API's JSON representation for
         // opaque message bodies. The websocket/protobuf client path sends raw bytes instead.
         payload.put("body", body);
-        return JsonCodec.message(doJson("POST", "/nodes/%d/users/%d/messages".formatted(target.nodeId(), target.userId()), token, payload, 200, 201));
+        if (input.syncMode() != null && input.syncMode() != MessageSyncMode.UNSPECIFIED) {
+            payload.put("sync_mode", input.syncMode().wireValue());
+        }
+        if (input.traceRequested()) payload.put("trace_requested", true);
+        JsonNode response = doJson("POST", "/nodes/%d/users/%d/messages".formatted(target.nodeId(), target.userId()), token, payload, 200, 201);
+        return new SendMessageResult(JsonCodec.message(response), JsonCodec.text(response, "trace_id"));
     }
 
     /**
@@ -360,6 +387,37 @@ public class TurntfHttpClient {
         if (targetNodeId != relayTarget.nodeId()) {
             throw new IllegalArgumentException("target node ID %d does not match target user nodeId %d".formatted(targetNodeId, relayTarget.nodeId()));
         }
+        postPacketJson(token, new SendPacketInput(relayTarget, body, mode, null));
+    }
+
+    /**
+     * 通过 HTTP 发送瞬时包，返回受理结果与 trace_id；不保证送达，不自动重试。
+     * HTTP 请求结构没有 target_session，传入具体会话时拒绝，避免静默丢掉定向语义。
+     * @param token HTTP Bearer
+     * @param input 瞬时包参数，targetSession 必须为空或全零
+     * @return 保留 packet_id 完整 uint64 位模式的结果
+     */
+    public SendPacketResult postPacketResult(String token, SendPacketInput input) {
+        JsonNode response = postPacketJson(token, input);
+        DeliveryMode mode = switch (JsonCodec.text(response, "delivery_mode")) {
+            case "best_effort" -> DeliveryMode.BEST_EFFORT;
+            case "route_retry" -> DeliveryMode.ROUTE_RETRY;
+            default -> DeliveryMode.UNSPECIFIED;
+        };
+        RelayAccepted accepted = new RelayAccepted(unsignedPacketId(response), JsonCodec.longValue(response, "source_node_id"),
+            JsonCodec.longValue(response, "target_node_id"), JsonCodec.userRef(response.path("recipient")),
+            mode, new SessionRef(0, ""));
+        return new SendPacketResult(accepted, JsonCodec.text(response, "trace_id"));
+    }
+
+    private JsonNode postPacketJson(String token, SendPacketInput input) {
+        UserRef relayTarget = input.target();
+        byte[] body = input.body();
+        DeliveryMode mode = input.deliveryMode();
+        Validation.validateUserRef(relayTarget, "target");
+        if (input.targetSession() != null && !input.targetSession().isZero()) {
+            throw new IllegalArgumentException("HTTP does not support targetSession");
+        }
         if (body == null || body.length == 0) {
             throw new IllegalArgumentException("body is required");
         }
@@ -370,7 +428,19 @@ public class TurntfHttpClient {
         // explicitly in JSON instead of relying on the protobuf oneof shape used by TurntfClient.
         payload.put("delivery_kind", "transient");
         payload.put("delivery_mode", mode.wireValue());
-        doJson("POST", "/nodes/%d/users/%d/messages".formatted(relayTarget.nodeId(), relayTarget.userId()), token, payload, 202);
+        if (input.traceRequested()) payload.put("trace_requested", true);
+        return doJson("POST", "/nodes/%d/users/%d/messages".formatted(relayTarget.nodeId(), relayTarget.userId()), token, payload, 202);
+    }
+
+    private static long unsignedPacketId(JsonNode response) {
+        try {
+            java.math.BigInteger value = new java.math.BigInteger(JsonCodec.text(response, "packet_id"));
+            if (value.signum() < 0 || value.bitLength() > 64) throw new NumberFormatException();
+            return value.longValue();
+        } catch (NumberFormatException error) {
+            throw new ProtocolError("invalid uint64 packet_id in HTTP transient response; keys=" + response.properties().stream()
+                .map(java.util.Map.Entry::getKey).toList());
+        }
     }
 
     /**

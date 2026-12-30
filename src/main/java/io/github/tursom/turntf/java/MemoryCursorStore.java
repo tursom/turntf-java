@@ -35,7 +35,7 @@ public final class MemoryCursorStore implements CursorStore {
         // 但重连恢复只需要稳定的游标列表。保留一条合成的 Message
         // 可以让测试和调试器检查存储状态，而无需特殊处理"仅游标"条目。
         messages.putIfAbsent(cursor, new Message(
-            new UserRef(0, 0),
+            cursor.recipient() == null ? new UserRef(0, 0) : cursor.recipient(),
             cursor.nodeId(),
             cursor.seq(),
             new UserRef(0, 0),

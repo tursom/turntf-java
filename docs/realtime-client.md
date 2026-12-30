@@ -24,7 +24,7 @@
 4. WebSocket 升级成功后，第一帧必须发送 `ClientEnvelope.login`
 5. 登录帧携带：
    - `Credentials` 中二选一的登录选择器：`(node_id, user_id)` 或 `login_name`
-   - `Credentials` 中的 `password`
+   - 有效的缓存 `reconnect_token`，否则使用 `Credentials` 中的 `password`；两者不同时发送
    - SDK 内部固定的 `protocol_version = "client-v1alpha5"`，不提供配置项
    - 本地游标快照 `seen_messages`
    - `Config.transientOnly`
@@ -35,6 +35,7 @@
 7. 登录成功后，SDK 开始处理：
    - `MessagePushed`
    - `PacketPushed`
+   - 独立的 `StreamFramePushed` 与 tracked `StreamFrameResult`
    - 各类 RPC 响应
    - `error`
    - `pong`
@@ -64,7 +65,9 @@ public record Config(
     Duration requestTimeout,
     boolean ackMessages,
     boolean transientOnly,
-    boolean realtimeStream
+    boolean realtimeStream,
+    String unixSocketPath,
+    int unixMaxFrameBytes
 ) { ... }
 ```
 
@@ -87,13 +90,22 @@ public record Config(
 - `pingInterval`
   应用层 ping 间隔。SDK 会定时发送 `Ping`，并用普通 RPC 超时语义等待 `Pong`
 - `requestTimeout`
-  所有 RPC 的统一超时，包括 `ping()`、`sendMessage()`、`createUser()` 等
+  所有 RPC 的统一超时，包括 `ping()`、`sendMessage()`、`createUser()` 等；也约束传输建立和首次登录，以及 UDS 写入（含排队）
 - `ackMessages`
   是否在消息本地持久化完成后自动发送 `AckMessage`
 - `transientOnly`
   登录时写入 `LoginRequest.transient_only`；通常用于只接收在线瞬时流的会话策略
 - `realtimeStream`
-  切换到 `/ws/realtime` 路径
+  WebSocket 切换到 `/ws/realtime` 路径；UDS 切换到 TNTF v1 mode 2，默认 mode 1
+- `unixSocketPath`
+  null 或空串使用 WebSocket；非空使用 JDK 21 原生 UNIX 流，相对路径以进程工作目录为准
+- `unixMaxFrameBytes`
+  UDS 双向帧上限（不含四字节长度头），默认 1 MiB，启用 UDS 时必须为 `1..8388608`；不启用时不校验
+
+原有两参数和完整 13 参数构造器继续保留，均委托至新构造器并默认使用 WebSocket。
+新增 `Config(baseUrl, credentials, unixSocketPath)` 可使用默认参数接入 UDS。
+`baseUrl` 在 UDS 模式下仍必填且校验，`http()` 和 HTTP 登录 helper 仍访问该地址。
+UDS 没有 HTTP Upgrade、HTTP-over-UDS 或 WebSocket 回退；详见 [UDS 专题](unix-socket-transport.md)。
 
 如果你用的是 `new Config(baseUrl, credentials)` 这个简化构造器，默认行为是：
 
@@ -186,6 +198,8 @@ public interface CursorStore {
 - `saveCursor()`
   用于记录游标已见；即使消息体已经归档到别处，登录重放只需要这个游标
 
+游标完整标识是 `(recipient, nodeId, seq)`。`Message.cursor()`、MemoryCursorStore 的键、ACK 与 seen_messages 都保留收件箱，避免频道/广播与个人消息同序号碰撞。旧 `MessageCursor(nodeId, seq)` 仍可构造，上报省略 recipient，由服务端解释为当前用户。
+
 ### 为什么必须先 `saveMessage()` 再 `saveCursor()`
 
 一旦游标被持久化，下一次登录时服务端就会把它视为“客户端已经拥有这条消息”，并据此跳过重发。如果此时消息体还没落盘，进程崩溃后就会出现：
@@ -216,13 +230,14 @@ public interface CursorStore {
 
 ## `ClientListener`
 
-`ClientListener` 提供五个回调：
+`ClientListener` 保留原五个回调，新增默认空实现的专用 Stream 回调：
 
 ```java
 public interface ClientListener {
     void onLogin(LoginInfo info);
     void onMessage(Message message);
     void onPacket(Packet packet);
+    default void onStreamFrame(StreamFramePushed frame) { }
     void onError(Throwable error);
     void onDisconnect(Throwable error);
 }
@@ -235,18 +250,22 @@ public interface ClientListener {
 - `onMessage()`
   只会在消息已经完成本地持久化流程之后触发；如果启用了自动 ack，SDK 也已经尝试发送 `AckMessage`
 - `onPacket()`
-  收到 transient packet 后立刻触发。packet 没有游标，不经过 `CursorStore`
+  transient packet 进入事件队列后触发。packet 没有游标，不经过 `CursorStore`
+- `onStreamFrame()`
+  专用 Stream 推送，在同一事件队列执行；不伪装成 packet，不存游标、不自动 AckMessage
 - `onError()`
   用于报告协议异常、非 request-scoped 的服务端错误、定时 ping 的异常、可重试错误等
 - `onDisconnect()`
-  当前连接真正结束时触发；无论后续是否重连，都会先走这一步
+  当前连接真正结束时异步通知；不保证该回调先于下一次连接的 `onLogin()` 执行
 
 ### 线程与阻塞注意事项
 
-回调由 SDK 的内部线程直接触发：
+两种传输使用相同的回调隔离：
 
-- WebSocket 帧处理线程负责大部分 `onLogin()`、`onMessage()`、`onPacket()`
-- 调度线程负责定时 ping 及其错误回调
+- `onLogin()`、`onMessage()`、`onPacket()`、`onStreamFrame()` 在每连接的独立串行事件队列中执行，退役后不再执行排队事件
+- RPC future 在独立虚拟线程上完成，允许同步 continuation 等待另一个 RPC
+- `onError()`/`onDisconnect()` 的生命周期及定时 ping 通知使用独立虚拟线程，不占用 reader 或期限调度器
+- 游标存储仍在 reader 路径同步执行，不能在存储方法中等待同一连接的 RPC
 
 因此：
 
@@ -261,29 +280,32 @@ public interface ClientListener {
 当当前连接因为网络或服务端关闭而失效时，SDK 会：
 
 1. 取消 ping 任务
-2. 清空 `authenticated`、`loginInfo`、`webSocket`
+2. 清空 `authenticated`、`loginInfo` 并关闭当前传输
 3. 让当前连接上的所有 pending RPC 立即失败
-4. 触发 `onDisconnect(error)`
+4. 异步通知 `onDisconnect(error)`
 5. 如果允许重连，则按指数退避等待后重拨
 
 ### 哪些情况不会重连
 
 - 显式调用了 `close()`
 - `Config.reconnect = false`
-- 登录失败且错误码是 `unauthorized`
+- 登录或已认证会话收到 `unauthorized`
 - 登录失败且错误码是 `unsupported_protocol_version`
 - 成功响应的 `protocol_version` 为空或不是 `client-v1alpha5`
 
-`unauthorized` 是当前凭证的终态错误。版本错误则表示 SDK 与服务端使用不同的 wire epoch；历史 envelope tag 曾复用，不能安全混跑。两类错误都无法通过重拨修复，因此 SDK 会在发布登录状态前失败并停止重连。
+每次成功登录保存正式 `reconnect_token` 和 `reconnect_token_expires_at_unix`。自动重连优先使用未到期 token，到期时清除并使用密码。unauthorized 清除 token、失败 pending 并停止自动重连；未 close 时业务可显式调用 `connect()` 重新使用密码。服务端优先校验 token，不会在 token 失败时回退密码，因此 SDK 不同时发送两种凭据。
+
+版本错误表示 SDK 与服务端使用不同的 wire epoch；历史 envelope tag 曾复用，不能安全混跑，SDK 在发布登录状态前失败并停止自动重连。HTTP 登录与 Bearer token 完全独立，不读写实时 token 缓存。
 
 ### pending RPC 为什么会在断线时立刻失败
 
-所有 request/response RPC 都依附于“发送它的那条 WebSocket 会话”。一旦该 socket 失效：
+所有 request/response RPC 都依附于发送它的那次连接（WebSocket 或 UDS）。一旦该连接失效：
 
 - 旧请求不可能从新 socket 获得响应
 - 等待到超时只会拖慢业务恢复速度
 
 因此 SDK 在断线时会立即让这些 future 失败，业务应自行决定是否重试。
+超时和取消也移除本连接 pending，重连不重放。专用 `sendStreamFrame()` 复用相同机制；`sendStreamFrameRaw()` 使用 request ID 0，仅等待本地发送，不注册 pending。完整 Stream、trace/sync 和请求映射见 [功能同步矩阵](feature-parity.md)。
 
 ## `session_ref` 与定向 transient packet
 

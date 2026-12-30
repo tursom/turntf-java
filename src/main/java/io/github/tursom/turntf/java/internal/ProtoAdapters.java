@@ -11,6 +11,10 @@ import io.github.tursom.turntf.java.LoggedInUser;
 import io.github.tursom.turntf.java.LoginInfo;
 import io.github.tursom.turntf.java.Message;
 import io.github.tursom.turntf.java.MessageCursor;
+import io.github.tursom.turntf.java.MessageSyncMode;
+import io.github.tursom.turntf.java.StreamFrameKind;
+import io.github.tursom.turntf.java.StreamFrameRequest;
+import io.github.tursom.turntf.java.StreamFramePushed;
 import io.github.tursom.turntf.java.OperationsStatus;
 import io.github.tursom.turntf.java.Packet;
 import io.github.tursom.turntf.java.PasswordInput;
@@ -71,14 +75,41 @@ public final class ProtoAdapters {
     }
 
     public static Client.MessageCursor toProto(MessageCursor input) {
-        return Client.MessageCursor.newBuilder().setNodeId(input.nodeId()).setSeq(input.seq()).build();
+        Client.MessageCursor.Builder builder = Client.MessageCursor.newBuilder().setNodeId(input.nodeId()).setSeq(input.seq());
+        Validation.validateOptionalUserRef(input.recipient(), "cursor.recipient");
+        if (!Validation.isZeroUserRef(input.recipient())) builder.setRecipient(toProto(input.recipient()));
+        return builder.build();
     }
 
     public static MessageCursor fromProto(Client.MessageCursor input) {
         if (input == null) {
             return new MessageCursor(0, 0);
         }
-        return new MessageCursor(input.getNodeId(), input.getSeq());
+        return new MessageCursor(input.getNodeId(), input.getSeq(), input.hasRecipient() ? fromProto(input.getRecipient()) : null);
+    }
+
+    public static Client.ClientMessageSyncMode toProto(MessageSyncMode mode) {
+        if (mode == null) return Client.ClientMessageSyncMode.CLIENT_MESSAGE_SYNC_MODE_UNSPECIFIED;
+        return switch (mode) {
+            case FORCE_SYNC -> Client.ClientMessageSyncMode.CLIENT_MESSAGE_SYNC_MODE_FORCE_SYNC;
+            case NO_SYNC -> Client.ClientMessageSyncMode.CLIENT_MESSAGE_SYNC_MODE_NO_SYNC;
+            case UNSPECIFIED -> Client.ClientMessageSyncMode.CLIENT_MESSAGE_SYNC_MODE_UNSPECIFIED;
+        };
+    }
+
+    public static Client.StreamFrameRequest toProto(StreamFrameRequest frame, long id) {
+        Validation.validateStreamFrame(frame);
+        return Client.StreamFrameRequest.newBuilder().setRequestId(id).setTarget(toProto(frame.target()))
+            .setTargetSession(toProto(frame.targetSession())).setStreamId(ByteString.copyFrom(frame.streamId()))
+            .setKind(frame.kind().wireValue()).setEpoch(frame.epoch()).setOffset(frame.offset()).setWindow(frame.window())
+            .setPayload(ByteString.copyFrom(frame.payload())).build();
+    }
+
+    public static StreamFramePushed fromProto(Client.StreamFramePushed frame) {
+        return new StreamFramePushed(fromProto(frame.getSender()), fromProto(frame.getRecipient()),
+            fromProto(frame.getSourceSession()), frame.getStreamId().toByteArray(),
+            StreamFrameKind.fromWireValue(frame.getKind()), frame.getEpoch(), frame.getOffset(), frame.getWindow(),
+            frame.getPayload().toByteArray());
     }
 
     public static User fromProto(Client.User input) {
@@ -123,9 +154,9 @@ public final class ProtoAdapters {
 
     public static Packet fromProto(Client.Packet input) {
         return new Packet(
-            // packet_id is the only stable identifier a transient sender gets back, so reject
-            // negative values early instead of letting them disappear into application logs.
-            Validation.requireUnsigned(input.getPacketId(), "packet_id"),
+            // Protobuf uint64 uses the complete long bit pattern. The server deliberately
+            // sets bit 63 for transient IDs; a negative Java value is therefore valid.
+            input.getPacketId(),
             input.getSourceNodeId(),
             input.getTargetNodeId(),
             fromProto(input.getRecipient()),
@@ -138,7 +169,7 @@ public final class ProtoAdapters {
 
     public static RelayAccepted fromProto(Client.TransientAccepted input) {
         return new RelayAccepted(
-            Validation.requireUnsigned(input.getPacketId(), "packet_id"),
+            input.getPacketId(),
             input.getSourceNodeId(),
             input.getTargetNodeId(),
             fromProto(input.getRecipient()),
@@ -282,7 +313,7 @@ public final class ProtoAdapters {
                     origin.getAppliedEventId(),
                     origin.getUnconfirmedEvents(),
                     origin.getCursorUpdatedAt(),
-                    Validation.requireUnsigned(origin.getRemoteLastEventId(), "remote_last_event_id"),
+                    origin.getRemoteLastEventId(),
                     origin.getPendingCatchup()
                 ));
             }
@@ -303,10 +334,10 @@ public final class ProtoAdapters {
                 peer.getRemoteMessageWindowSize(),
                 peer.getClockOffsetMs(),
                 peer.getLastClockSync(),
-                Validation.requireUnsigned(peer.getSnapshotDigestsSentTotal(), "snapshot_digests_sent_total"),
-                Validation.requireUnsigned(peer.getSnapshotDigestsReceivedTotal(), "snapshot_digests_received_total"),
-                Validation.requireUnsigned(peer.getSnapshotChunksSentTotal(), "snapshot_chunks_sent_total"),
-                Validation.requireUnsigned(peer.getSnapshotChunksReceivedTotal(), "snapshot_chunks_received_total"),
+                peer.getSnapshotDigestsSentTotal(),
+                peer.getSnapshotDigestsReceivedTotal(),
+                peer.getSnapshotChunksSentTotal(),
+                peer.getSnapshotChunksReceivedTotal(),
                 peer.getLastSnapshotDigestAt(),
                 peer.getLastSnapshotChunkAt()
             ));
@@ -325,7 +356,8 @@ public final class ProtoAdapters {
     }
 
     public static LoginInfo loginInfo(Client.LoginResponse input) {
-        return new LoginInfo(fromProto(input.getUser()), input.getProtocolVersion(), fromProto(input.getSessionRef()));
+        return new LoginInfo(fromProto(input.getUser()), input.getProtocolVersion(), fromProto(input.getSessionRef()),
+            input.getReconnectToken(), input.getReconnectTokenExpiresAtUnix());
     }
 
     public static DeleteUserResult deleteUserResult(Client.DeleteUserResponse input) {

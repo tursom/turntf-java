@@ -20,12 +20,12 @@ public final class ServerError extends TurntfException {
      *
      * @param code      服务器返回的错误码，如 "unauthorized"、"not_found" 等
      * @param message   服务器返回的错误描述信息
-     * @param requestId 请求的唯一标识符，为 0 时表示请求 ID 不可用；可用于后续与服务端排查问题
+     * @param requestId uint64 请求 ID 的完整 long 位模式，0 表示无请求 ID；日志使用无符号十进制
      */
     public ServerError(String code, String message, long requestId) {
         super(requestId == 0
             ? "turntf server error: " + code + " (" + message + ")"
-            : "turntf server error: " + code + " (" + message + "), request_id=" + requestId);
+            : "turntf server error: " + code + " (" + message + "), request_id=" + Long.toUnsignedString(requestId));
         this.code = code;
         this.requestId = requestId;
     }

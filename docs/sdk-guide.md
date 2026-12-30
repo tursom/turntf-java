@@ -105,9 +105,11 @@ connect() 调用
 
 - 显式调用 `close()`
 - `Config.reconnect = false`
-- 登录失败且错误码是 `unauthorized`（视为凭证终态错误）
+- 登录或会话收到 `unauthorized`（清重连 token 缓存，停止自动重连；未 close 时允许显式 connect 使用密码）
 - 登录失败且错误码是 `unsupported_protocol_version`
 - `LoginResponse.protocol_version` 为空或不是 SDK 固定的 `client-v1alpha5`
+
+重连优先发送尚未过期的正式 reconnect_token；每次成功登录轮换，到期改用密码。HTTP Bearer 独立。专用 Stream、trace/sync、recipient 游标和 24 种请求对应关系见 [功能同步矩阵](feature-parity.md)。
 
 ---
 

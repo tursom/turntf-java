@@ -24,11 +24,11 @@ public record SessionRef(long servingNodeId, String sessionId) {
     /**
      * 判断此会话引用是否有效。
      * <p>
-     * 当 {@code servingNodeId} 不为 0 且 {@code sessionId} 非空时返回 {@code true}。
+     * 与服务端 Valid 一致：节点必须为正，sessionId 去掉空白后非空；回传时仍保留原字符串。
      *
      * @return 如果会话引用有效则返回 {@code true}
      */
     public boolean valid() {
-        return servingNodeId != 0 && sessionId != null && !sessionId.isEmpty();
+        return servingNodeId > 0 && sessionId != null && !sessionId.isBlank();
     }
 }

@@ -55,6 +55,10 @@ String token = http.loginWithPassword(4096, 1, PasswordInput.hashed("$2a$10$..."
 
 所有需要认证的方法都接受 `String token` 作为第一个参数，SDK 自动注入 `Authorization: Bearer <token>` 头。
 
+HTTP Bearer 与实时登录的 reconnect token 分开管理，不能互换。`TurntfClient.http()` 复用 HTTP 地址和 OkHttpClient，不把 WS/UDS token 注入 HTTP。
+
+持久消息可用 `postMessage(token, SendMessageInput)` 指定 `MessageSyncMode.FORCE_SYNC` / `NO_SYNC`；null 或 UNSPECIFIED 省略 `sync_mode`。`postMessageResult(token, input)` 和 `postPacketResult(token, SendPacketInput)` 保留响应 `trace_id`，采集由 input.traceRequested 控制。旧 postMessage 仍返回 Message，旧 postPacket 仍为 void。HTTP 瞬时请求未定义 target_session，结果方法拒绝非零会话参数；按会话发送使用 WS/UDS。示例与完整边界见 [功能同步矩阵](feature-parity.md)。
+
 ### 登录注意事项
 
 - `login()` 会在客户端进行 bcrypt 哈希，如果上层系统已经完成了 bcrypt，使用 `PasswordInput.hashed(...)` 避免重复哈希
